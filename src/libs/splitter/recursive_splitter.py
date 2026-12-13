@@ -41,6 +41,7 @@ class RecursiveSplitter(BaseSplitter):
     DEFAULT_SEPARATORS = [
         "\n\n",  # Double newline (paragraphs)
         "\n",    # Single newline
+        "。", "！", "？", "；", "，",
         ". ",    # Sentence endings
         "! ",
         "? ",
@@ -89,7 +90,6 @@ class RecursiveSplitter(BaseSplitter):
                 "Missing ingestion configuration in settings. "
                 "Expected settings.ingestion.chunk_size and settings.ingestion.chunk_overlap"
             ) from e
-        
         # 验证配置
         if not isinstance(self.chunk_size, int) or self.chunk_size <= 0:
             raise ValueError(f"chunk_size must be a positive integer, got: {self.chunk_size}")
@@ -168,3 +168,14 @@ class RecursiveSplitter(BaseSplitter):
                 f"Text length: {len(text)}, chunk_size: {self.chunk_size}, "
                 f"chunk_overlap: {self.chunk_overlap}"
             ) from e
+
+
+class FixedLengthSplitter(RecursiveSplitter):
+    """Split at character offsets with an exact window stride."""
+
+    def __init__(self, settings: Any, **kwargs: Any) -> None:
+        super().__init__(settings, separators=[""], strip_whitespace=False, **kwargs)
+
+    def split_text(self, text: str, trace: Optional[Any] = None, **kwargs: Any) -> List[str]:
+        self.validate_text(text)
+        return [chunk for chunk in self._splitter.split_text(text) if chunk.strip()]

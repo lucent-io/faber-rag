@@ -249,6 +249,7 @@ class IngestionSettings:
     batch_size: int
     chunk_refiner: ChunkRefinerSettings = field(default_factory=lambda: ChunkRefinerSettings())
     metadata_enricher: MetadataEnricherSettings = field(default_factory=lambda: MetadataEnricherSettings())
+    similarity_threshold: float = 0.45
 
 
 @dataclass(frozen=True)
@@ -305,6 +306,7 @@ class Settings:
                 batch_size=_require_int(ingestion, "batch_size", "ingestion"),
                 chunk_refiner=chunk_refiner,
                 metadata_enricher=metadata_enricher,
+                similarity_threshold=ingestion.get("similarity_threshold", 0.45),
             )
 
         vision_llm_settings = None

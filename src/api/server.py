@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,13 +20,15 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from src.core.settings import load_settings, resolve_path, Settings, SettingsError
 from src.api.services.data_service import DataService
 from src.api.services.trace_service import TraceService
 from src.api.services.config_service import ConfigService
 from src.api.services.query_service import QueryService
+from src.api.workflow_options import CollectionName
+from src.api.workflows import index_write_lock, ingest_file, router as workflow_router
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+app.include_router(workflow_router)
 
 # CORS 中间件
 app.add_middleware(
@@ -163,17 +165,12 @@ app.add_middleware(
 
 # ── Global Services ─────────────────────────────────────────────
 
-_data_service: Optional[DataService] = None
 _trace_service: Optional[TraceService] = None
 _config_service: Optional[ConfigService] = None
-_query_service: Optional[QueryService] = None
 
 
 def get_data_service() -> DataService:
-    global _data_service
-    if _data_service is None:
-        _data_service = DataService()
-    return _data_service
+    return DataService()
 
 
 def get_trace_service() -> TraceService:
@@ -191,10 +188,9 @@ def get_config_service() -> ConfigService:
 
 
 def get_query_service() -> QueryService:
-    global _query_service
-    if _query_service is None:
-        _query_service = QueryService()
-    return _query_service
+    if not hasattr(app.state, "query_service"):
+        app.state.query_service = QueryService()
+    return app.state.query_service
 
 
 # ── Health Check ─────────────────────────────────────────────────
@@ -386,15 +382,16 @@ async def get_images(source_hash: str, collection: Optional[str] = Query(None)):
 
 
 @app.delete("/api/data/documents", response_model=DeleteResult)
-async def delete_document(
+def delete_document(
     source_path: str = Query(...),
     collection: str = Query("default"),
     source_hash: Optional[str] = Query(None)
 ):
     """删除文档。"""
     try:
-        service = get_data_service()
-        result = service.delete_document(source_path, collection, source_hash)
+        with index_write_lock:
+            result = get_data_service().delete_document(source_path, collection, source_hash)
+            get_query_service().invalidate_collection(collection)
         return DeleteResult(
             success=result.success,
             chunks_deleted=result.chunks_deleted,
@@ -407,11 +404,12 @@ async def delete_document(
 
 
 @app.delete("/api/data/reset")
-async def reset_all():
+def reset_all():
     """清空所有数据。"""
     try:
-        service = get_data_service()
-        result = service.reset_all()
+        with index_write_lock:
+            result = get_data_service().reset_all()
+            get_query_service().reload()
         return {
             "collections_deleted": result["collections_deleted"],
             "bm25_cleared": result["bm25_cleared"],
@@ -426,76 +424,15 @@ async def reset_all():
 
 
 @app.post("/api/ingestion/upload")
-async def upload_and_ingest(
+def upload_and_ingest(
     file: UploadFile = File(...),
-    collection: str = Form("default")
+    collection: CollectionName = Form("default")
 ):
     """上传并处理文档。"""
-    from src.ingestion.pipeline import IngestionPipeline
-    from src.core.trace import TraceContext, TraceCollector
-
-    tmp_path: Optional[str] = None
-    trace: Optional[TraceContext] = None
-    try:
-        settings = load_settings()
-
-        # 保存上传的文件到临时位置
-        suffix = Path(file.filename or "upload").suffix
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp_path = tmp.name
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                tmp.write(chunk)
-
-        # 运行处理流程
-        trace = TraceContext(trace_type="ingestion")
-        trace.metadata["source_path"] = file.filename or ""
-        trace.metadata["collection"] = collection
-        trace.metadata["source"] = "dashboard"
-
-        def _run_pipeline():
-            pipeline = IngestionPipeline(settings, collection=collection)
-            try:
-                return pipeline.run(
-                    file_path=tmp_path,
-                    trace=trace,
-                    on_progress=lambda stage, current, total: None,  # 简化，暂不报告进度
-                    source_path=file.filename or tmp_path,
-                )
-            finally:
-                pipeline.close()
-
-        result = await asyncio.to_thread(_run_pipeline)
-
-        # 记录追踪
-        try:
-            TraceCollector().collect(trace)
-            logger.info("Ingestion trace collected: %s", trace.trace_id)
-        except Exception as e:
-            logger.exception("Failed to collect ingestion trace: %s", e)
-
-        return {
-            "doc_id": result.doc_id if result else "",
-            "success": bool(result and result.success),
-            "error": None if result and result.success else (result.error if result else "empty result"),
-        }
-    except Exception as e:
-        logger.exception("Failed to upload and ingest")
-        if trace is not None:
-            try:
-                TraceCollector().collect(trace)
-            except Exception:
-                logger.exception("Failed to collect failed ingestion trace")
-        return {
-            "doc_id": "",
-            "success": False,
-            "error": str(e)
-        }
-    finally:
-        if tmp_path:
-            Path(tmp_path).unlink(missing_ok=True)
+    result = ingest_file(file, collection)
+    if result["success"]:
+        get_query_service().invalidate_collection(collection)
+    return result
 
 
 # ── Trace Endpoints ─────────────────────────────────────────────
@@ -514,7 +451,7 @@ async def list_traces(
                 trace_id=t["trace_id"],
                 trace_type=t.get("trace_type", ""),
                 started_at=t["started_at"],
-                elapsed_ms=t.get("elapsed_ms"),
+                elapsed_ms=t.get("total_elapsed_ms", t.get("elapsed_ms")),
                 metadata=t.get("metadata", {}),
                 stages=[
                     Stage(
@@ -546,7 +483,7 @@ async def get_trace(trace_id: str):
             trace_id=trace["trace_id"],
             trace_type=trace.get("trace_type", ""),
             started_at=trace["started_at"],
-            elapsed_ms=trace.get("elapsed_ms"),
+            elapsed_ms=trace.get("total_elapsed_ms", trace.get("elapsed_ms")),
             metadata=trace.get("metadata", {}),
             stages=[
                 Stage(

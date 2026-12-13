@@ -106,11 +106,19 @@ class DataService:
         每个字典包含以下键：source_path、source_hash、collection、
         chunk_count、image_count、processed_at。
         """
-        self._ensure_stores(collection)
         from dataclasses import asdict
 
-        docs = self._manager.list_documents(collection)
-        return [asdict(d) for d in docs]
+        if collection:
+            if collection not in self.list_collections():
+                return []
+            self._ensure_stores(collection)
+            return [asdict(doc) for doc in self._manager.list_documents(collection)]
+
+        documents = []
+        for name in self.list_collections():
+            self._ensure_stores(name)
+            documents.extend(asdict(doc) for doc in self._manager.list_documents(name))
+        return documents
 
     def get_document_detail(
         self, doc_id: str, collection: Optional[str] = None
@@ -149,7 +157,7 @@ class DataService:
                         "metadata": metas[i] if metas else {},
                     }
                 )
-            return chunks
+            return sorted(chunks, key=lambda chunk: chunk["metadata"].get("chunk_index", 0))
         except Exception as exc:
             logger.warning("Failed to get chunks for %s: %s", source_hash, exc)
             return []
@@ -160,7 +168,7 @@ class DataService:
         """返回文档的图片记录。"""
         self._ensure_stores(collection)
         try:
-            return self._images.list_images(doc_hash=source_hash)
+            return self._images.list_images(collection=self._current_collection, doc_hash=source_hash)
         except Exception as exc:
             logger.warning("Failed to get images for %s: %s", source_hash, exc)
             return []

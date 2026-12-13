@@ -27,7 +27,7 @@ except ImportError:
     MARKITDOWN_AVAILABLE = False
 
 try:
-    import fitz  # PyMuPDF
+    import pymupdf as fitz
     PYMUPDF_AVAILABLE = True
 except ImportError:
     PYMUPDF_AVAILABLE = False
@@ -61,7 +61,8 @@ class PdfLoader(BaseLoader):
     def __init__(
         self,
         extract_images: bool = True,
-        image_storage_dir: str | Path = "data/images"
+        image_storage_dir: str | Path = "data/images",
+        image_namespace: str = "",
     ):
         """Initialize PDF Loader.
         
@@ -77,6 +78,7 @@ class PdfLoader(BaseLoader):
         
         self.extract_images = extract_images
         self.image_storage_dir = Path(image_storage_dir)
+        self.image_namespace = image_namespace
         self._markitdown = MarkItDown()
     
     def load(self, file_path: str | Path) -> Document:
@@ -235,6 +237,8 @@ class PdfLoader(BaseLoader):
                         
                         # 生成 image ID and filename
                         image_id = self._generate_image_id(doc_hash, page_num + 1, img_index + 1)
+                        if self.image_namespace:
+                            image_id = f"{self.image_namespace}_{image_id}"
                         image_filename = f"{image_id}.{image_ext}"
                         image_path = image_dir / image_filename
                         
@@ -297,7 +301,7 @@ class PdfLoader(BaseLoader):
             
         except Exception as e:
             logger.warning(f"Image extraction failed for {pdf_path}: {e}")
-            # Graceful degradation: return original text without images            return text_content, []
+            return text_content, []
     
     @staticmethod
     def _generate_image_id(doc_hash: str, page: int, sequence: int) -> str:

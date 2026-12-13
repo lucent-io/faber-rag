@@ -15,20 +15,19 @@
 - 幂等性：基于 SHA256 对未更改文件进行跳过
 """
 
+import tempfile
+import time
 from pathlib import Path
 from typing import Callable, List, Optional, Dict, Any
-import time
 
-from src.core.settings import Settings, load_settings, resolve_path
-from src.core.types import Document, Chunk
+from src.core.settings import EmbeddingSettings, Settings, load_settings, resolve_path
 from src.core.trace.trace_context import TraceContext
 from src.observability.logger import get_logger
 
 # Libs layer imports
 from src.libs.loader.file_integrity import SQLiteIntegrityChecker
-from src.libs.loader.pdf_loader import PdfLoader
+from src.libs.loader.document_loader import load_document
 from src.libs.embedding.embedding_factory import EmbeddingFactory
-from src.libs.vector_store.vector_store_factory import VectorStoreFactory
 
 # Ingestion layer imports
 from src.ingestion.chunking.document_chunker import DocumentChunker
@@ -128,7 +127,13 @@ class IngestionPipeline:
         self,
         settings: Settings,
         collection: str = "default",
-        force: bool = False
+        force: bool = False,
+        *,
+        extract_images: bool = True,
+        refine: bool = True,
+        enrich: bool = True,
+        build_keywords: bool = True,
+        configured_embedding: Optional[EmbeddingSettings] = None,
     ):
         """使用所有组件初始化 Pipeline。
 
@@ -140,6 +145,9 @@ class IngestionPipeline:
         self.settings = settings
         self.collection = collection
         self.force = force
+        self.extract_images = extract_images
+        self.build_keywords = build_keywords
+        self.configured_embedding = configured_embedding or settings.embedding
 
         # 初始化所有组件
         logger.info("初始化摄取 Pipeline 组件...")
@@ -148,23 +156,13 @@ class IngestionPipeline:
         self.integrity_checker = SQLiteIntegrityChecker(db_path=str(resolve_path("data/db/ingestion_history.db")))
         logger.info("  ✓ FileIntegrityChecker 已初始化")
 
-        # 阶段 2：加载器
-        self.loader = PdfLoader(
-            extract_images=True,
-            image_storage_dir=str(resolve_path(f"data/images/{collection}"))
-        )
-        logger.info("  ✓ PdfLoader 已初始化")
-
         # 阶段 3：分块器
         self.chunker = DocumentChunker(settings)
         logger.info("  ✓ DocumentChunker 已初始化")
 
         # 阶段 4：转换
-        self.chunk_refiner = ChunkRefiner(settings)
-        logger.info(f"  ✓ ChunkRefiner 已初始化 (use_llm={self.chunk_refiner.use_llm})")
-
-        self.metadata_enricher = MetadataEnricher(settings)
-        logger.info(f"  ✓ MetadataEnricher 已初始化 (use_llm={self.metadata_enricher.use_llm})")
+        self.chunk_refiner = ChunkRefiner(settings) if refine else None
+        self.metadata_enricher = MetadataEnricher(settings) if enrich else None
 
         self.image_captioner = ImageCaptioner(settings)
         has_vision = self.image_captioner.llm is not None
@@ -176,12 +174,9 @@ class IngestionPipeline:
         self.dense_encoder = DenseEncoder(embedding, batch_size=batch_size)
         logger.info(f"  ✓ DenseEncoder 已初始化 (provider={settings.embedding.provider})")
 
-        self.sparse_encoder = SparseEncoder()
-        logger.info("  ✓ SparseEncoder 已初始化")
-
         self.batch_processor = BatchProcessor(
             dense_encoder=self.dense_encoder,
-            sparse_encoder=self.sparse_encoder,
+            sparse_encoder=SparseEncoder() if build_keywords else None,
             batch_size=batch_size
         )
         logger.info(f"  ✓ BatchProcessor 已初始化 (batch_size={batch_size})")
@@ -227,8 +222,12 @@ class IngestionPipeline:
         _source_path = source_path if source_path else str(file_path)
         stages: Dict[str, Any] = {}
         _total_stages = 6
+        current_stage = "integrity"
+        file_hash = None
 
         def _notify(stage_name: str, step: int) -> None:
+            nonlocal current_stage
+            current_stage = stage_name
             if on_progress is not None:
                 on_progress(stage_name, step, _total_stages)
 
@@ -248,16 +247,22 @@ class IngestionPipeline:
             logger.info("\n📋 阶段 1：文件完整性检查")
             _notify("integrity", 1)
 
+            started = time.monotonic()
             file_hash = self.integrity_checker.compute_sha256(str(file_path))
             logger.info(f"  文件哈希：{file_hash[:16]}...")
 
-            if not self.force and self.integrity_checker.should_skip(file_hash):
+            already_indexed = self.integrity_checker.should_skip(file_hash, self.collection)
+            skipped = not self.force and already_indexed
+            stages["integrity"] = {"file_hash": file_hash, "skipped": skipped}
+            if trace is not None:
+                trace.record_stage("integrity", stages["integrity"], (time.monotonic() - started) * 1000)
+            if skipped:
                 logger.info(f"  ⏭️  文件已处理，跳过（使用 force=True 重新处理）")
                 return PipelineResult(
                     success=True,
                     file_path=str(file_path),
                     doc_id=file_hash,
-                    stages={"integrity": {"skipped": True, "reason": "already_processed"}}
+                    stages=stages,
                 )
 
             stages["integrity"] = {"file_hash": file_hash, "skipped": False}
@@ -270,7 +275,15 @@ class IngestionPipeline:
             _notify("load", 2)
 
             _t0 = time.monotonic()
-            document = self.loader.load(str(file_path))
+            document = load_document(
+                file_path,
+                source_path=_source_path,
+                file_hash=file_hash,
+                extract_images=self.extract_images,
+                image_storage_dir=resolve_path(f"data/images/{self.collection}"),
+                image_namespace=self.collection,
+            )
+            document.metadata["collection"] = self.collection
             _elapsed = (time.monotonic() - _t0) * 1000.0
 
             text_preview = document.text[:200].replace('\n', ' ') + "..." if len(document.text) > 200 else document.text
@@ -288,7 +301,7 @@ class IngestionPipeline:
             }
             if trace is not None:
                 trace.record_stage("load", {
-                    "method": "markitdown",
+                    "method": "utf8" if file_path.suffix.lower() in {".md", ".txt"} else "markitdown",
                     "doc_id": document.id,
                     "text_length": len(document.text),
                     "image_count": image_count,
@@ -326,7 +339,9 @@ class IngestionPipeline:
             }
             if trace is not None:
                 trace.record_stage("split", {
-                    "method": "recursive",
+                    "method": self.settings.ingestion.splitter,
+                    "chunk_size": self.settings.ingestion.chunk_size,
+                    "chunk_overlap": self.settings.ingestion.chunk_overlap,
                     "chunk_count": len(chunks),
                     "avg_chunk_size": sum(len(c.text) for c in chunks) // len(chunks) if chunks else 0,
                     "chunks": [
@@ -352,7 +367,8 @@ class IngestionPipeline:
             _t0_transform = time.monotonic()
             # 优化前快照
             _pre_refine_texts = {c.id: c.text for c in chunks}
-            chunks = self.chunk_refiner.transform(chunks, trace)
+            if self.chunk_refiner:
+                chunks = self.chunk_refiner.transform(chunks, trace)
             refined_by_llm = sum(1 for c in chunks if c.metadata.get("refined_by") == "llm")
             refined_by_rule = sum(1 for c in chunks if c.metadata.get("refined_by") == "rule")
             logger.info(f"      LLM 优化：{refined_by_llm}, 规则优化：{refined_by_rule}")
@@ -361,7 +377,8 @@ class IngestionPipeline:
             # 4b：元数据丰富
             logger.info("  4b. 元数据丰富...")
             logger.info(f"      输入分块数：{len(chunks)}")
-            chunks = self.metadata_enricher.transform(chunks, trace)
+            if self.metadata_enricher:
+                chunks = self.metadata_enricher.transform(chunks, trace)
             enriched_by_llm = sum(1 for c in chunks if c.metadata.get("enriched_by") == "llm")
             enriched_by_rule = sum(1 for c in chunks if c.metadata.get("enriched_by") == "rule")
             logger.info(f"      LLM 丰富：{enriched_by_llm}, 规则丰富：{enriched_by_rule}")
@@ -384,6 +401,7 @@ class IngestionPipeline:
             if trace is not None:
                 trace.record_stage("transform", {
                     "method": "refine+enrich+caption",
+                    "skipped": not (self.chunk_refiner or self.metadata_enricher or self.image_captioner.llm),
                     "refined_by_llm": refined_by_llm,
                     "refined_by_rule": refined_by_rule,
                     "enriched_by_llm": enriched_by_llm,
@@ -428,9 +446,17 @@ class IngestionPipeline:
                 logger.info(f"  稠密向量：{len(dense_vectors)} (dim={len(dense_vectors[0]) if dense_vectors else 0})")
                 logger.info(f"  稀疏统计：{len(sparse_stats)} 文档")
                 
-                # 如果有失败的批次，记录警告
-                if failed_chunks > 0:
-                    logger.warning(f"  ⚠️  有 {failed_chunks} 个分块编码失败，但继续处理")
+                if failed_chunks:
+                    errors = [
+                        str(stage["data"]["error"])
+                        for stage in (trace.stages if trace else [])
+                        if stage["stage"].endswith("_error") and "error" in stage["data"]
+                    ]
+                    detail = errors[0] if errors else "请检查编码模型配置"
+                    raise RuntimeError(f"{failed_chunks} 个片段编码失败。{detail}")
+                dimension = self.settings.embedding.dimensions
+                if any(len(vector) != dimension for vector in dense_vectors):
+                    raise ValueError(f"编码模型返回的实际维度与设定的 {dimension} 维不一致。")
                 
                 # 记录阶段数据到 stages（用于 Dashboard 显示）
                 stages["encoding"] = {
@@ -500,60 +526,43 @@ class IngestionPipeline:
             logger.info("\n💾 阶段 6：存储")
             _notify("upsert", 6)
 
+            _t0_storage = time.monotonic()
+            store = self.vector_upserter.vector_store
+            embedding = self.settings.embedding
+            store.check_embedding(embedding, self.configured_embedding)
+            for chunk in chunks:
+                chunk.metadata.update(
+                    rag_embedding_provider=embedding.provider, rag_embedding_model=embedding.model,
+                    rag_embedding_dimensions=embedding.dimensions,
+                )
+            old = store.collection.get(
+                where={"doc_hash": file_hash}, include=["embeddings", "documents", "metadatas"]
+            )
+            old_ids = set(old["ids"])
+            index_path = self.bm25_indexer.index_dir / f"{self.collection}_bm25.json"
+            index_before = index_path.read_bytes() if index_path.exists() else None
+            old_images = self.image_storage.list_images(collection=self.collection, doc_hash=file_hash)
+            old_image_ids = {image["image_id"] for image in old_images}
+            vector_ids: list[str] = []
+            images = document.metadata.get("images", [])
+            registered_images = []
+
             try:
-                # 6a：向量插入/更新
-                logger.info("  6a. 向量存储 (ChromaDB)...")
-                logger.info(f"      准备存储 {len(dense_vectors)} 个向量")
-                _t0_storage = time.monotonic()
                 vector_ids = self.vector_upserter.upsert(chunks, dense_vectors, trace)
-                _elapsed_storage = (time.monotonic() - _t0_storage) * 1000.0
-                logger.info(f"      ✅ 存储了 {len(vector_ids)} 个向量")
-                if vector_ids:
-                    logger.info(f"      第一个向量 ID: {vector_ids[0]}")
-                
-                # 记录成功信息到 stages
-                stages["storage"] = {
-                    "vector_count": len(vector_ids),
-                    "bm25_docs": len(sparse_stats),
-                    "images_indexed": len(document.metadata.get("images", [])),
-                }
-                
-            except Exception as e:
-                logger.error(f"  ❌ 向量存储失败：{e}", exc_info=True)
-                # 记录错误信息到 stages
-                stages["storage"] = {"error": str(e), "type": type(e).__name__}
-                # 即使失败也要记录阶段到 trace
-                if trace is not None:
-                    trace.record_stage("upsert", {
-                        "error": str(e),
-                        "error_type": type(e).__name__,
-                        "vectors_stored": 0,
-                    }, elapsed_ms=(time.monotonic() - _t0_storage) * 1000.0)
-                raise
-            
-            try:
-                # 将 BM25 分块 ID 与 Chroma 向量 ID 对齐，以便 SparseRetriever
-                # 可以在检索后在向量存储中查找 BM25 命中结果。
-                logger.info(f"      关联 {len(sparse_stats)} 个 BM25 统计到向量 ID...")
                 for stat, vid in zip(sparse_stats, vector_ids):
                     stat["chunk_id"] = vid
 
-                # 6b：BM25 索引
-                logger.info("  6b. BM25 索引...")
-                logger.info(f"      准备为 {len(sparse_stats)} 个文档构建索引")
-                self.bm25_indexer.add_documents(
-                    sparse_stats,
-                    collection=self.collection,
-                    doc_id=document.id,
-                    trace=trace,
-                )
-                logger.info(f"      ✅ 完成索引构建")
+                if self.build_keywords:
+                    self.bm25_indexer.add_documents(
+                        sparse_stats, collection=self.collection, trace=trace, replace_ids=old_ids
+                    )
+                elif old_ids:
+                    self.bm25_indexer.remove_document(file_hash, self.collection, chunk_ids=old_ids)
 
-                # 6c：在图片存储索引中注册图片
-                # 注意：图片已由 PdfLoader 保存，我们只需要索引它们
-                logger.info("  6c. 图片存储索引...")
-                images = document.metadata.get("images", [])
-                logger.info(f"      发现 {len(images)} 张图片")
+                stale_ids = old_ids.difference(vector_ids)
+                if stale_ids:
+                    store.delete(sorted(stale_ids))
+
                 for img in images:
                     img_path = Path(img["path"])
                     if img_path.exists():
@@ -562,31 +571,53 @@ class IngestionPipeline:
                             file_path=img_path,
                             collection=self.collection,
                             doc_hash=file_hash,
-                            page_num=img.get("page", 0)
+                            page_num=img.get("page", 0),
                         )
-                logger.info(f"      ✅ 索引了 {len(images)} 张图片")
-            except Exception as e:
-                logger.error("  ❌ 索引阶段失败，正在回滚已写入向量：%s", e, exc_info=True)
+                        registered_images.append(img["id"])
+                for image_id in old_image_ids.difference(registered_images):
+                    self.image_storage.delete_image(image_id, remove_file=False)
+
+                self.integrity_checker.mark_success(file_hash, _source_path, self.collection)
+            except Exception:
                 try:
-                    if vector_ids:
-                        self.vector_upserter.vector_store.delete(vector_ids)
-                        logger.info("      已回滚 %d 个向量", len(vector_ids))
-                except Exception as rollback_error:
-                    logger.exception("      向量回滚失败：%s", rollback_error)
-                stages["storage"] = {
-                    **stages.get("storage", {}),
-                    "error": str(e),
-                    "type": type(e).__name__,
-                    "rolled_back_vectors": len(vector_ids),
-                }
+                    added_ids = set(vector_ids).difference(old_ids)
+                    if added_ids:
+                        store.delete(sorted(added_ids))
+                    if old_ids:
+                        store.collection.upsert(
+                            ids=old["ids"], embeddings=old["embeddings"],
+                            documents=old["documents"], metadatas=old["metadatas"],
+                        )
+                except Exception:
+                    logger.exception("向量索引回滚失败")
+
+                try:
+                    if index_before is None:
+                        index_path.unlink(missing_ok=True)
+                    else:
+                        with tempfile.NamedTemporaryFile(dir=index_path.parent, delete=False) as temp:
+                            temp.write(index_before)
+                        Path(temp.name).replace(index_path)
+                except Exception:
+                    logger.exception("BM25 索引回滚失败")
+
+                try:
+                    for image_id in set(registered_images).difference(old_image_ids):
+                        self.image_storage.delete_image(image_id)
+                    for image in old_images:
+                        self.image_storage.register_image(
+                            image["image_id"], image["file_path"], self.collection,
+                            file_hash, image["page_num"],
+                        )
+                except Exception:
+                    logger.exception("图片索引回滚失败")
                 raise
-            
-            # 更新 stages 中的详细信息
-            stages["storage"].update({
+
+            stages["storage"] = {
                 "vector_count": len(vector_ids),
                 "bm25_docs": len(sparse_stats),
-                "images_indexed": len(images)
-            })
+                "images_indexed": len(registered_images),
+            }
             
             _elapsed_storage = (time.monotonic() - _t0_storage) * 1000.0
             if trace is not None:
@@ -621,6 +652,7 @@ class IngestionPipeline:
                         "backend": "BM25",
                         "collection": self.collection,
                         "count": len(sparse_stats),
+                        "enabled": self.build_keywords,
                         "path": f"data/db/bm25/{self.collection}/",
                     },
                     "image_store": {
@@ -630,11 +662,6 @@ class IngestionPipeline:
                     },
                     "chunk_mapping": chunk_storage,
                 }, elapsed_ms=_elapsed_storage)
-
-            # ─────────────────────────────────────────────────────────────
-            # 标记成功
-            # ─────────────────────────────────────────────────────────────
-            self.integrity_checker.mark_success(file_hash, _source_path, self.collection)
 
             logger.info("\n" + "=" * 60)
             logger.info("✅ Pipeline 成功完成！")
@@ -657,12 +684,15 @@ class IngestionPipeline:
 
         except Exception as e:
             logger.error(f"❌ Pipeline 失败：{e}", exc_info=True)
-            self.integrity_checker.mark_failed(file_hash, str(file_path), str(e))
+            if trace is not None and not (trace.get_stage_data(current_stage) or {}).get("error"):
+                trace.record_stage(current_stage, {"error": str(e)})
+            if file_hash is not None:
+                self.integrity_checker.mark_failed(file_hash, _source_path, str(e), self.collection)
 
             return PipelineResult(
                 success=False,
                 file_path=str(file_path),
-                doc_id=file_hash if 'file_hash' in locals() else None,
+                doc_id=file_hash,
                 error=str(e),
                 stages=stages
             )
@@ -670,6 +700,7 @@ class IngestionPipeline:
     def close(self) -> None:
         """清理资源。"""
         self.image_storage.close()
+        self.integrity_checker.close()
 
 
 def run_pipeline(

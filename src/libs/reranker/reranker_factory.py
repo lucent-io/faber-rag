@@ -80,9 +80,14 @@ class RerankerFactory:
             LLMReranker = _lazy_import_llm_reranker()
             cls.register_provider("llm", LLMReranker)
         
-        # Lazy register Cross-Encoder reranker if not already registered        if "cross_encoder" not in cls._PROVIDERS:
+        if "cross_encoder" not in cls._PROVIDERS:
             CrossEncoderReranker = _lazy_import_cross_encoder_reranker()
             cls.register_provider("cross_encoder", CrossEncoderReranker)
+
+        if "lexical" not in cls._PROVIDERS:
+            from src.libs.reranker.lexical_reranker import LexicalReranker
+
+            cls.register_provider("lexical", LexicalReranker)
         
         try:
             rerank_settings = settings.rerank

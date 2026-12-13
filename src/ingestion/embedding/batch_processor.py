@@ -82,7 +82,7 @@ class BatchProcessor:
     def __init__(
         self,
         dense_encoder: DenseEncoder,
-        sparse_encoder: SparseEncoder,
+        sparse_encoder: Optional[SparseEncoder],
         batch_size: int = 100,
     ):
         """初始化批处理器。
@@ -162,12 +162,8 @@ class BatchProcessor:
                 logger.info(f"BatchProcessor: Encoding dense vectors for batch {batch_idx} (size={len(batch)})")
                 batch_dense = self.dense_encoder.encode(batch, trace=trace)
                 logger.info(f"BatchProcessor: Dense encoder returned {len(batch_dense)} vectors for batch {batch_idx}")
+                batch_sparse = self.sparse_encoder.encode(batch, trace=trace) if self.sparse_encoder else []
                 dense_vectors.extend(batch_dense)
-                
-                # 稀疏编码
-                logger.info(f"BatchProcessor: Encoding sparse stats for batch {batch_idx} (size={len(batch)})")
-                batch_sparse = self.sparse_encoder.encode(batch, trace=trace)
-                logger.info(f"BatchProcessor: Sparse encoder returned {len(batch_sparse)} stats for batch {batch_idx}")
                 sparse_stats.extend(batch_sparse)
                 
                 successful_chunks += len(batch)

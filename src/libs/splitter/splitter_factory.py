@@ -23,8 +23,12 @@ def _register_builtin_providers() -> None:
     """
     # 导入 here to avoid circular imports and handle missing dependencies gracefully
     try:
-        from src.libs.splitter.recursive_splitter import RecursiveSplitter
+        from src.libs.splitter.recursive_splitter import FixedLengthSplitter, RecursiveSplitter
+        from src.libs.splitter.semantic_splitter import SemanticSplitter
+
         SplitterFactory.register_provider("recursive", RecursiveSplitter)
+        SplitterFactory.register_provider("fixed_length", FixedLengthSplitter)
+        SplitterFactory.register_provider("semantic", SemanticSplitter)
     except ImportError:
         pass  # RecursiveSplitter not available (missing langchain dependency)
 
@@ -33,8 +37,7 @@ class SplitterFactory:
     """Factory for creating Splitter provider instances.
     
     This factory reads the splitter configuration from settings and instantiates
-    the corresponding Splitter implementation. Supported providers will be added
-    in subsequent tasks (B7.5).
+    the corresponding Splitter implementation.
     
     Design Principles Applied:
     - Factory Pattern: Centralizes object creation logic.
@@ -91,8 +94,7 @@ class SplitterFactory:
             available = ", ".join(sorted(cls._PROVIDERS.keys())) if cls._PROVIDERS else "none"
             raise ValueError(
                 f"Unsupported Splitter provider: '{provider_name}'. "
-                f"Available providers: {available}. "
-                "Provider implementations will be added in task B7.5."
+                f"Available providers: {available}."
             )
         
         try:

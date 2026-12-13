@@ -47,7 +47,7 @@ class BM25Indexer:
         }
     
     BM25 IDF 公式:
-        IDF(term) = log((N - df + 0.5) / (df + 0.5))
+        IDF(term) = log(1 + (N - df + 0.5) / (df + 0.5))
         
         其中:
         - N = 文档总数
@@ -141,35 +141,19 @@ class BM25Indexer:
         total_length = sum(stat["doc_length"] for stat in term_stats)
         avg_doc_length = total_length / num_docs if num_docs > 0 else 0.0
         
-        # Calculate document frequency (DF) for each term
-        doc_freq: Dict[str, int] = {}
-        for stat in term_stats:
-            for term in stat["term_frequencies"].keys():
-                doc_freq[term] = doc_freq.get(term, 0) + 1
-        
-        # 步骤 2: 构建 inverted index with IDF
+        # 步骤 2: 逐片段收集词项的倒排记录。
         index: Dict[str, Dict[str, Any]] = {}
-        
-        for term, df in doc_freq.items():
-            # Calculate IDF using BM25 formula
-            idf = self._calculate_idf(num_docs, df)
-            
-            # 构建 posting list for this term
-            postings = []
-            for stat in term_stats:
-                tf = stat["term_frequencies"].get(term, 0)
-                if tf > 0:  # Only include docs that contain this term
-                    postings.append({
-                        "chunk_id": stat["chunk_id"],
-                        "tf": tf,
-                        "doc_length": stat["doc_length"]
-                    })
-            
-            index[term] = {
-                "idf": idf,
-                "df": df,
-                "postings": postings
-            }
+        for stat in term_stats:
+            for term, frequency in stat["term_frequencies"].items():
+                if frequency <= 0:
+                    continue
+                info = index.setdefault(term, {"postings": []})
+                info["postings"].append({
+                    "chunk_id": stat["chunk_id"], "tf": frequency, "doc_length": stat["doc_length"],
+                })
+        for info in index.values():
+            info["df"] = len(info["postings"])
+            info["idf"] = self._calculate_idf(num_docs, info["df"])
         
         # 步骤 3：存储 metadata
         self._metadata = {
@@ -216,6 +200,8 @@ class BM25Indexer:
             
             self._metadata = data["metadata"]
             self._index = data["index"]
+            for term in self._index.values():
+                term["idf"] = self._calculate_idf(self._metadata["num_docs"], term["df"])
             
             return True
             
@@ -247,7 +233,7 @@ class BM25Indexer:
             >>> results = indexer.query(["machine", "learning"], top_k=5)
             >>> results[0]["score"] > 0  # 如果找到匹配则为 True
         """
-        if not self._index:
+        if not self._metadata:
             raise ValueError("Index not loaded. Call load() or build() first.")
         
         if not query_terms:
@@ -313,6 +299,8 @@ class BM25Indexer:
         collection: str = "default",
         doc_id: Optional[str] = None,
         trace: Optional[Any] = None,
+        *,
+        replace_ids: Optional[set[str]] = None,
     ) -> None:
         """增量添加文档到 BM25 索引。
 
@@ -335,15 +323,14 @@ class BM25Indexer:
         if not self._index:
             self.load(collection)
 
-        # 删除该文档的旧倒排记录 (重新摄入情况)
-        if doc_id and self._index:
-            self.remove_document(doc_id, collection)
-
         # 从当前索引记录重建现有的术语统计
+        removed_ids = (replace_ids or set()) | {stat["chunk_id"] for stat in term_stats}
         existing_stats: Dict[str, Dict[str, Any]] = {}  # chunk_id -> stat
         for term, term_data in self._index.items():
             for posting in term_data["postings"]:
                 cid = posting["chunk_id"]
+                if cid in removed_ids or (doc_id and cid.startswith(doc_id)):
+                    continue
                 if cid not in existing_stats:
                     existing_stats[cid] = {
                         "chunk_id": cid,
@@ -362,6 +349,8 @@ class BM25Indexer:
         self,
         doc_id: str,
         collection: str = "default",
+        *,
+        chunk_ids: Optional[set[str]] = None,
     ) -> bool:
         """从 BM25 索引中删除文档的所有记录。
 
@@ -381,13 +370,14 @@ class BM25Indexer:
                 return False
 
         removed_any = False
+        exact_ids = chunk_ids or set()
         terms_to_delete: list[str] = []
 
         for term, term_data in self._index.items():
             original_len = len(term_data["postings"])
             term_data["postings"] = [
                 p for p in term_data["postings"]
-                if not p["chunk_id"].startswith(doc_id)
+                if p["chunk_id"] not in exact_ids and not p["chunk_id"].startswith(doc_id)
             ]
             if len(term_data["postings"]) < original_len:
                 removed_any = True
@@ -403,15 +393,13 @@ class BM25Indexer:
 
         if removed_any:
             # 重新计算全局元数据
-            all_chunk_ids: set[str] = set()
-            total_length = 0
-            for td in self._index.values():
-                for p in td["postings"]:
-                    all_chunk_ids.add(p["chunk_id"])
-                    total_length += p["doc_length"]
-
-            num_docs = len(all_chunk_ids)
-            avg_doc_length = total_length / num_docs if num_docs else 0.0
+            lengths = {
+                posting["chunk_id"]: posting["doc_length"]
+                for data in self._index.values()
+                for posting in data["postings"]
+            }
+            num_docs = len(lengths)
+            avg_doc_length = sum(lengths.values()) / num_docs if num_docs else 0.0
 
             # 重新计算 IDF 值
             for td in self._index.values():
@@ -440,7 +428,7 @@ class BM25Indexer:
         返回:
             IDF 分数 (对于非常常见的术语可能为负)
         """
-        return math.log((num_docs - df + 0.5) / (df + 0.5))
+        return math.log1p((num_docs - df + 0.5) / (df + 0.5))
     
     def _calculate_bm25_score(
         self,

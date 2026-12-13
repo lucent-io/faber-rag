@@ -8,6 +8,7 @@
 import json
 import logging
 from pathlib import Path
+from threading import Lock
 from typing import Optional
 
 from src.core.settings import resolve_path
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 # 追踪文件的默认绝对路径（与 CWD 无关）
 _DEFAULT_TRACES_PATH = resolve_path("logs/traces.jsonl")
+_write_lock = Lock()
 
 
 class TraceCollector:
@@ -46,7 +48,7 @@ class TraceCollector:
                 trace.finish()
 
             line = json.dumps(trace.to_dict(), ensure_ascii=False)
-            with self._path.open("a", encoding="utf-8") as fh:
+            with _write_lock, self._path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         except Exception:
             logger.exception("写入追踪 %s 失败", trace.trace_id)

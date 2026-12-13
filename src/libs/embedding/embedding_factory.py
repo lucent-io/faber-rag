@@ -112,6 +112,10 @@ class EmbeddingFactory:
 # 模块导入时自动注册提供商
 def _register_builtin_providers() -> None:
     """向工厂注册内置嵌入提供商。"""
+    from src.libs.embedding.hashed_embedding import HashedEmbedding
+
+    EmbeddingFactory.register_provider("local_hash", HashedEmbedding)
+
     try:
         from src.libs.embedding.openai_embedding import OpenAIEmbedding
         EmbeddingFactory.register_provider("openai", OpenAIEmbedding)

@@ -160,6 +160,8 @@ class CoreReranker:
             return "llm"
         elif "CrossEncoder" in class_name:
             return "cross_encoder"
+        elif "Lexical" in class_name:
+            return "lexical"
         elif "None" in class_name:
             return "none"
         else:

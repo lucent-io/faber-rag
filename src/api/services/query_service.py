@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 
 from src.core.response.response_builder import MCPToolResponse, ResponseBuilder
@@ -39,7 +39,6 @@ class QueryService:
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self._settings = settings
-        self._embedding_client: Any = None
         self._reranker: Any = None
         self._hybrid_search_by_collection: Dict[str, Any] = {}
         self._response_builder = ResponseBuilder()
@@ -53,9 +52,11 @@ class QueryService:
     def reload(self) -> None:
         """Drop cached settings and components."""
         self._settings = None
-        self._embedding_client = None
         self._reranker = None
         self._hybrid_search_by_collection.clear()
+
+    def invalidate_collection(self, collection: str) -> None:
+        self._hybrid_search_by_collection.pop(collection, None)
 
     def get_hybrid_search(self, collection: str) -> Any:
         """Return a cached HybridSearch instance for *collection*."""
@@ -74,16 +75,14 @@ class QueryService:
         from src.libs.embedding.embedding_factory import EmbeddingFactory
         from src.libs.vector_store.vector_store_factory import VectorStoreFactory
 
-        if self._embedding_client is None:
-            self._embedding_client = EmbeddingFactory.create(self.settings)
-
         vector_store = VectorStoreFactory.create(
             self.settings,
             collection_name=collection,
         )
+        settings = replace(self.settings, embedding=vector_store.embedding_settings(self.settings.embedding))
         dense_retriever = create_dense_retriever(
-            settings=self.settings,
-            embedding_client=self._embedding_client,
+            settings=settings,
+            embedding_client=EmbeddingFactory.create(settings),
             vector_store=vector_store,
         )
         bm25_indexer = BM25Indexer(

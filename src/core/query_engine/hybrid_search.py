@@ -77,6 +77,7 @@ class HybridSearchConfig:
     enable_sparse: bool = True
     parallel_retrieval: bool = True
     metadata_filter_post: bool = True
+    strict_paths: bool = False
 
 
 @dataclass
@@ -260,7 +261,10 @@ class HybridSearch:
         )
 
         # 步骤 3: 处理降级场景
+        fusion_start = time.monotonic()
         used_fallback = False
+        if self.config.strict_paths and (dense_error or sparse_error) and dense_results is None and sparse_results is None:
+            raise RuntimeError("; ".join(error for error in (dense_error, sparse_error) if error))
         if dense_error and sparse_error:
             # 都失败 - 抛出异常
             raise RuntimeError(
@@ -277,16 +281,11 @@ class HybridSearch:
             logger.warning(f"Sparse retrieval failed, using dense only: {sparse_error}")
             used_fallback = True
             fused_results = dense_results or []
-        elif not dense_results and not sparse_results:
-            # 都成功但返回空
-            fused_results = []
         else:
-            # 步骤 4: 融合结果
             fused_results = self._fuse_results(
                 dense_results=dense_results or [],
                 sparse_results=sparse_results or [],
                 top_k=effective_top_k,
-                trace=trace,
             )
 
         # 步骤 5: 应用融合后元数据过滤器（如有）
@@ -295,6 +294,18 @@ class HybridSearch:
 
         # 步骤 6: 限制为 top_k
         final_results = fused_results[:effective_top_k]
+        if trace is not None:
+            two_lists = bool(dense_results and sparse_results)
+            method = ("rrf" if self.fusion else "interleave") if two_lists else "passthrough"
+            trace.record_stage("fusion", {
+                "method": method,
+                "rrf_k": self.fusion.k if two_lists and self.fusion is not None else None,
+                "top_k": effective_top_k,
+                "input_lists": int(bool(dense_results)) + int(bool(sparse_results)),
+                "result_count": len(final_results),
+                "chunks": _snapshot_results(final_results),
+                "skipped": not two_lists,
+            }, elapsed_ms=(time.monotonic() - fusion_start) * 1000)
 
         logger.debug(f"HybridSearch：返回 {len(final_results)} 个结果")
 
@@ -391,6 +402,10 @@ class HybridSearch:
             and self.sparse_retriever is not None
             and processed_query.keywords  # 稀疏检索需要关键词
         )
+        if trace is not None and self.config.enable_sparse and not processed_query.keywords:
+            trace.record_stage("sparse_retrieval", {
+                "method": "bm25", "result_count": 0, "skipped": True, "reason": "没有可检索的关键词",
+            })
 
         if not run_dense and not run_sparse:
             # 没有什么要运行的
@@ -577,6 +592,8 @@ class HybridSearch:
         except Exception as e:
             error_msg = f"Sparse retrieval error: {e}"
             logger.error(error_msg)
+            if trace is not None:
+                trace.record_stage("sparse_retrieval", {"method": "bm25", "error": str(e)})
             return None, error_msg
 
     def _fuse_results(
@@ -584,7 +601,6 @@ class HybridSearch:
         dense_results: List[RetrievalResult],
         sparse_results: List[RetrievalResult],
         top_k: int,
-        trace: Optional[Any],
     ) -> List[RetrievalResult]:
         """使用 RRF 融合稠密和稀疏结果。
 
@@ -616,22 +632,10 @@ class HybridSearch:
             # 只有一个来源，无需融合
             return ranking_lists[0][:top_k]
 
-        _t0 = time.monotonic()
-        fused = self.fusion.fuse(
+        return self.fusion.fuse(
             ranking_lists=ranking_lists,
             top_k=top_k,
-            trace=trace,
         )
-        _elapsed = (time.monotonic() - _t0) * 1000.0
-        if trace is not None:
-            trace.record_stage("fusion", {
-                "method": "rrf",
-                "input_lists": len(ranking_lists),
-                "top_k": top_k,
-                "result_count": len(fused),
-                "chunks": _snapshot_results(fused),
-            }, elapsed_ms=_elapsed)
-        return fused
 
     def _interleave_results(
         self,
@@ -752,6 +756,9 @@ def create_hybrid_search(
     dense_retriever: Optional[DenseRetriever] = None,
     sparse_retriever: Optional[SparseRetriever] = None,
     fusion: Optional[RRFFusion] = None,
+    config: Optional[HybridSearchConfig] = None,
+    *,
+    use_rrf: bool = True,
 ) -> HybridSearch:
     """用于创建带默认组件的 HybridSearch 的工厂函数。
 
@@ -776,7 +783,7 @@ def create_hybrid_search(
         ... )
     """
     # 如果未提供则创建默认融合
-    if fusion is None:
+    if fusion is None and use_rrf:
         from src.core.query_engine.fusion import RRFFusion
         rrf_k = 60
         if settings is not None:
@@ -791,4 +798,5 @@ def create_hybrid_search(
         dense_retriever=dense_retriever,
         sparse_retriever=sparse_retriever,
         fusion=fusion,
+        config=config,
     )

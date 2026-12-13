@@ -159,7 +159,7 @@ class VectorUpserter:
         chunk_index = chunk.metadata["chunk_index"]
         
         # Compute stable hashes
-        source_hash = hashlib.sha256(source_path.encode("utf-8")).hexdigest()[:8]
+        source_hash = chunk.metadata.get("doc_hash") or hashlib.sha256(source_path.encode("utf-8")).hexdigest()[:8]
         content_hash = hashlib.sha256(chunk.text.encode("utf-8")).hexdigest()[:8]
         
         # 格式: {source_hash}_{index:04d}_{content_hash}

@@ -7,6 +7,7 @@ ChromaDB 是一个轻量级、开源的嵌入数据库，专为本地优先部�
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -21,7 +22,7 @@ from src.core.settings import resolve_path
 from src.libs.vector_store.base_vector_store import BaseVectorStore
 
 if TYPE_CHECKING:
-    from src.core.settings import Settings
+    from src.core.settings import EmbeddingSettings, Settings
 
 logger = logging.getLogger(__name__)
 
@@ -136,12 +137,14 @@ class ChromaStore(BaseVectorStore):
                 f"Failed to initialize ChromaDB client at '{self.persist_directory}': {e}"
             ) from e
         
-        # Get or create collection
+        # 查询只读取已有集合，避免输入错误产生空索引。
         try:
-            self.collection = self.client.get_or_create_collection(
-                name=self.collection_name,
-                metadata={"hnsw:space": "cosine"}  # Use cosine similarity
-            )
+            if kwargs.get("existing_only"):
+                self.collection = self.client.get_collection(name=self.collection_name)
+            else:
+                self.collection = self.client.get_or_create_collection(
+                    name=self.collection_name, metadata={"hnsw:space": "cosine"}
+                )
         except Exception as e:
             raise RuntimeError(
                 f"Failed to get or create collection '{self.collection_name}': {e}"
@@ -151,6 +154,32 @@ class ChromaStore(BaseVectorStore):
             f"ChromaStore initialized successfully. "
             f"Collection count: {self.collection.count()}"
         )
+
+    def embedding_settings(self, configured: EmbeddingSettings) -> EmbeddingSettings:
+        """Resolve the encoder used to build this collection."""
+        records = self.collection.get(limit=1, include=["metadatas"])
+        metadata = (records.get("metadatas") or [{}])[0] or {}
+        provider = metadata.get("rag_embedding_provider")
+        if provider is None:
+            return configured
+        if provider not in (configured.provider, "local_hash"):
+            raise ValueError(f"集合使用 {provider} 编码，请恢复对应的服务端配置后再查询。")
+        return replace(
+            configured,
+            provider=provider,
+            model=metadata["rag_embedding_model"],
+            dimensions=metadata["rag_embedding_dimensions"],
+        )
+
+    def check_embedding(self, embedding: EmbeddingSettings, configured: EmbeddingSettings) -> None:
+        """Keep documents in a collection in the same vector space."""
+        if not self.collection.count():
+            return
+        current = self.embedding_settings(configured)
+        if (current.provider, current.model, current.dimensions) != (
+            embedding.provider, embedding.model, embedding.dimensions
+        ):
+            raise ValueError("集合已有索引，且向量模型或维度不同。请为本次构建选择新的集合。")
     
     def upsert(
         self,

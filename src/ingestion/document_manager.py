@@ -119,7 +119,7 @@ class DocumentManager:
             chunk_count = self._count_chunks(source_hash)
 
             # 统计图片数
-            image_count = self._count_images(source_hash)
+            image_count = self._count_images(source_hash, coll)
 
             docs.append(
                 DocumentInfo(
@@ -220,6 +220,7 @@ class DocumentManager:
                     return result
 
         # 1. ChromaDB - 删除匹配 source_hash 的分块
+        chunk_ids = self._get_chunk_ids(source_hash)
         try:
             count = self.chroma.delete_by_metadata(
                 {"doc_hash": source_hash}
@@ -231,14 +232,14 @@ class DocumentManager:
         # 2. BM25 - 移除此文档的索引项
         try:
             result.bm25_removed = self.bm25.remove_document(
-                source_hash, collection
+                source_hash, collection, chunk_ids=set(chunk_ids)
             )
         except Exception as e:
             result.errors.append(f"BM25 移除失败: {e}")
 
         # 3. ImageStorage - 按 doc_hash 删除图片
         try:
-            images = self.images.list_images(doc_hash=source_hash)
+            images = self.images.list_images(collection=collection, doc_hash=source_hash)
             deleted_imgs = 0
             for img in images:
                 if self.images.delete_image(img["image_id"]):
@@ -250,7 +251,7 @@ class DocumentManager:
         # 4. FileIntegrity - 移除摄取记录
         try:
             result.integrity_removed = self.integrity.remove_record(
-                source_hash
+                source_hash, collection
             )
         except Exception as e:
             result.errors.append(f"FileIntegrity 移除失败: {e}")
@@ -310,10 +311,10 @@ class DocumentManager:
         except Exception:
             return []
 
-    def _count_images(self, source_hash: str) -> int:
+    def _count_images(self, source_hash: str, collection: Optional[str] = None) -> int:
         """统计属于 *source_hash* 的图片数。"""
         try:
-            return len(self.images.list_images(doc_hash=source_hash))
+            return len(self.images.list_images(doc_hash=source_hash, collection=collection))
         except Exception:
             return 0
 
